@@ -1,0 +1,439 @@
+name: Build YAAP waffle kernel (BakaSU + SUSFS built in)
+
+# Rebuilds the kernel of a YAAP OnePlus 12 (waffle) ROM build with KernelSU (BakaSU) and SUSFS
+# compiled in, and repacks it into that ROM's boot.img.
+#
+# The build mirrors the ROM's own kernel build so the ROM's modules keep loading:
+# - kernel commit taken from the ROM's boot.img ("Linux version 6.1.x-@<hash>")
+# - the real Oplus driver / devicetree repos checked out next to the kernel, where the kernel's
+#   symlinks expect them (kernel/oneplus/sm8650{,-modules,-devicetrees}) -- no stubs
+# - config = gki_defconfig + the device tree's fragments, same clang build as the ROM, ThinLTO
+# - same kernel release string (vermagic), checked; symbol CRCs checked against the ROM
+#   developer's own kernelsu.ko for that ROM build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ota_url:
+        description: YAAP waffle OTA zip to build for. Empty = newest in yaap/ota-info. Must be the build installed on the phone.
+        type: string
+        default: ''
+      ksu_repo:
+        description: KernelSU fork with native SUSFS support (CONFIG_KSU_SUSFS)
+        type: string
+        default: Baka-SU/BakaSU
+      ksu_ref:
+        description: branch/tag/sha in ksu_repo. Version code = 30700 + commit count; the manager app must be at least as new.
+        type: string
+        default: main
+      susfs_ref:
+        description: branch/tag/sha in gitlab.com/simonpunk/susfs4ksu (must be a gki-android14-6.1 line)
+        type: string
+        default: gki-android14-6.1
+      yaap_branch:
+        description: branch of yaap/kernel_oneplus_sm8650-modules and -devicetrees
+        type: string
+        default: seventeen
+      clang_commit:
+        description: platform/prebuilts/clang/host/linux-x86 commit holding the ROM's clang-r596125 build
+        type: string
+        default: 9b144befdfd93b90e02c663504fb9f4b95f9faf8
+      publish_release:
+        description: also publish the images as a GitHub release
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  KERNEL_REPO: yaap/kernel_oneplus_sm8650
+  # clang build id the ROM's kernel must report; bump together with clang_commit / r596125 below
+  CLANG_BUILD: '15071444'
+  MAGISK_VERSION: v31.1
+  PAYLOAD_DUMPER_VERSION: 2.1.0
+  # where the ROM developer publishes the kernelsu.ko built inside each ROM build (tag = ROM date)
+  REFERENCE_LKM_REPO: RealJohnGalt/ksu-lkm
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      ARCH: arm64
+      LLVM: 1
+      LLVM_IAS: 1
+      # the device tree passes this to the kernel make (TARGET_KERNEL_ADDITIONAL_FLAGS)
+      TARGET_BOARD_PLATFORM: pineapple
+      KBUILD_BUILD_USER: build-user
+      KBUILD_BUILD_HOST: build-host
+      GH_TOKEN: ${{ github.token }}
+      W: /mnt/k
+      K: /mnt/k/kernel/oneplus/sm8650
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk (the image leaves ~10 GB on a 72 GB root)
+        run: |
+          set -euxo pipefail
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache \
+            /usr/local/.ghcup /usr/share/swift /opt/az /usr/lib/mono /usr/local/share/chromium
+          sudo apt-get clean
+          df -h /
+
+      - name: Deps (packages, payload-dumper-go, magiskboot)
+        run: |
+          set -euxo pipefail
+          # dwarves (pahole) for DEBUG_INFO_BTF; kmod for modinfo / modprobe --dump-modversions
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev dwarves kmod patch unzip zip
+          mkdir -p "$RUNNER_TEMP/bin"
+          v=$PAYLOAD_DUMPER_VERSION
+          curl -fsSL --retry 3 "https://github.com/ssut/payload-dumper-go/releases/download/$v/payload-dumper-go_${v}_linux_amd64.tar.gz" \
+            | tar xz -C "$RUNNER_TEMP/bin" payload-dumper-go
+          # magiskboot is a static binary shipped inside the Magisk apk
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/magisk.apk" \
+            "https://github.com/topjohnwu/Magisk/releases/download/$MAGISK_VERSION/Magisk-$MAGISK_VERSION.apk"
+          unzip -p "$RUNNER_TEMP/magisk.apk" lib/x86_64/libmagiskboot.so > "$RUNNER_TEMP/bin/magiskboot"
+          chmod +x "$RUNNER_TEMP/bin/magiskboot"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          sudo mkdir -p "$W" && sudo chown "$USER" "$W"
+          mkdir -p "$W/stock" "$GITHUB_WORKSPACE/dist"
+
+      - name: ROM to build for
+        id: rom
+        env:
+          OTA_URL: ${{ inputs.ota_url }}
+        run: |
+          set -euo pipefail
+          if [ -n "$OTA_URL" ]; then
+            url=$OTA_URL
+            rom=$(basename "${url%%\?*}")
+            ts=0
+          else
+            # signed builds live on full-signed, full-signed-1, ...; take the newest waffle.json among them
+            ts=0
+            for b in $(gh api 'repos/yaap/ota-info/branches?per_page=100' --jq '.[].name | select(startswith("full-signed"))'); do
+              j=$(gh api -H 'Accept: application/vnd.github.raw' "repos/yaap/ota-info/contents/waffle/waffle.json?ref=$b" 2>/dev/null) || continue
+              t=$(jq -r '.response[0].datetime // 0' <<<"$j")
+              if [ "$t" -gt "$ts" ]; then
+                ts=$t
+                rom=$(jq -r '.response[0].filename' <<<"$j")
+                url=$(jq -r '.response[0].url // empty' <<<"$j")
+              fi
+            done
+            [ "$ts" -gt 0 ] && [ -n "${url:-}" ] || { echo "::error::no waffle OTA url in yaap/ota-info; pass ota_url"; exit 1; }
+          fi
+          # YAAP-17-Calypso-waffle-20261116.zip -> 20261116
+          day=$(grep -oE '[0-9]{8}' <<<"$rom" | tail -1 || true)
+          [ -n "$day" ] || { echo "::error::no build date in the ROM file name '$rom'"; exit 1; }
+          # build time, used to pick the driver repos' commits; without ota-info, end of the build day
+          [ "$ts" -gt 0 ] || ts=$(date -u -d "$day 23:59:59" +%s)
+          echo "rom=$rom day=$day ts=$ts ($(date -ud "@$ts")) url=$url"
+          { echo "rom=$rom"; echo "day=$day"; echo "ts=$ts"; echo "url=$url"; } >> "$GITHUB_OUTPUT"
+
+      # the OTA is ~4 GB; keep each ROM's stock images so it is downloaded once
+      - uses: actions/cache@v4
+        id: stock
+        with:
+          path: /mnt/k/stock
+          key: stock-v1-${{ steps.rom.outputs.rom }}
+
+      - name: Stock boot.img / init_boot.img from the OTA
+        if: steps.stock.outputs.cache-hit != 'true'
+        env:
+          URL: ${{ steps.rom.outputs.url }}
+        run: |
+          set -euxo pipefail
+          cd "$W"
+          curl -fSL --retry 3 -o ota.zip "$URL"
+          payload-dumper-go -p boot,init_boot -o otaout ota.zip
+          rm ota.zip
+          mv otaout/*.img stock/
+          ls -l stock
+          test -s stock/boot.img
+
+      - name: Save stock images (the post-step never runs when the job dies)
+        if: steps.stock.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /mnt/k/stock
+          key: stock-v1-${{ steps.rom.outputs.rom }}
+
+      - name: Kernel commit of the ROM
+        id: k
+        run: |
+          set -euo pipefail
+          mkdir -p "$W/unpack" && cd "$W/unpack"
+          magiskboot unpack "$W/stock/boot.img"
+          test -s kernel
+          # magiskboot wrote the decompressed kernel; no pipe here (pipefail + SIGPIPE)
+          LC_ALL=C grep -a -m1 -o 'Linux version [0-9][[:print:]]*' kernel | head -n1 > "$W/kver.txt"
+          cat "$W/kver.txt"
+          if ! grep -q "Android ($CLANG_BUILD," "$W/kver.txt"; then
+            echo "::error::this ROM was built with a different clang than $CLANG_BUILD; update clang_commit / r596125 / CLANG_BUILD"
+            exit 1
+          fi
+          rel=$(awk '{print $3}' "$W/kver.txt")
+          # the release string carries the commit as 6.1.x-@<hash>; stock kbuild uses -g<hash>
+          short=$(grep -oE -- '-(@|g)[0-9a-f]{7,40}' <<<"$rel" | head -1 | cut -c3-)
+          [ -n "$short" ] || { echo "::error::no commit hash (-@<hash> / -g<hash>) in '$rel'"; exit 1; }
+          sha=$(gh api "repos/$KERNEL_REPO/commits/$short" --jq .sha)
+          echo "release=$rel kernel=$sha"
+          { echo "rel=$rel"; echo "sha=$sha"; } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        id: clang
+        with:
+          path: clang
+          key: clang-r596125 # r596125 is hardcoded in the URL below; bump both together
+
+      - name: Download clang (slow, cached afterwards)
+        if: steps.clang.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p clang
+          curl -fsSL --retry 3 https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/${{ inputs.clang_commit }}/clang-r596125.tar.gz | tar xz -C clang
+
+      - name: Save clang cache (the post-step never runs when the job dies)
+        if: steps.clang.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: clang
+          key: clang-r596125
+
+      - name: Deps (swap, sized from what is actually free)
+        run: |
+          set -euxo pipefail
+          free -h; df -h / /mnt
+          # one budget for swap + sources + out dir; the ThinLTO vmlinux link needs the overflow
+          avail=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
+          size=$(( avail - 30 ))   # ~27 G for the trees + out dir
+          [ "$size" -gt 12 ] && size=12
+          echo "avail=${avail}G swap=${size}G"
+          if [ "$size" -lt 4 ]; then echo "::warning::only ${avail}G free, skipping swap"; exit 0; fi
+          # /swapfile already exists in the image (in use) -> 'Text file busy'
+          sudo swapoff /swapfile.extra 2>/dev/null || true
+          sudo rm -f /swapfile.extra
+          sudo fallocate -l ${size}G /swapfile.extra
+          sudo chmod 600 /swapfile.extra
+          sudo mkswap /swapfile.extra
+          sudo swapon /swapfile.extra
+          sudo sysctl -w vm.swappiness=60
+          sudo swapon --show; free -h
+
+      - name: Deps (clang on PATH)
+        run: |
+          set -euxo pipefail
+          echo "$PWD/clang/bin" >> "$GITHUB_PATH"
+          clang/bin/clang --version | head -1
+
+      - name: Sources (kernel, Oplus drivers, devicetrees, KernelSU, SUSFS)
+        env:
+          KERNEL_SHA: ${{ steps.k.outputs.sha }}
+          ROM_TS: ${{ steps.rom.outputs.ts }}
+          YAAP_BRANCH: ${{ inputs.yaap_branch }}
+          KSU_REPO: ${{ inputs.ksu_repo }}
+          KSU_REF: ${{ inputs.ksu_ref }}
+          SUSFS_REF: ${{ inputs.susfs_ref }}
+        run: |
+          set -euo pipefail
+          # same layout as the ROM tree: the kernel's symlinks point at ../sm8650-modules and ../sm8650-devicetrees
+          mkdir -p "$K"
+          git -C "$K" init -q
+          git -C "$K" remote add o "https://github.com/$KERNEL_REPO"
+          git -C "$K" fetch -q --depth 1 o "$KERNEL_SHA"
+          git -C "$K" checkout -q FETCH_HEAD
+
+          # the sibling repos have no per-ROM tags: take what was on the branch when the ROM was built
+          until=$(date -u -d "@$ROM_TS" +%Y-%m-%dT%H:%M:%SZ)
+          for r in modules devicetrees; do
+            d="$K-$r"
+            git clone -q --filter=blob:none --no-checkout -b "$YAAP_BRANCH" "https://github.com/$KERNEL_REPO-$r" "$d"
+            s=$(git -C "$d" rev-list -1 --before="$until" HEAD)
+            [ -n "$s" ] || s=$(git -C "$d" rev-parse HEAD)
+            git -C "$d" checkout -q "$s"
+            echo "sm8650-$r: $s ($(git -C "$d" log -1 --format=%cI))"
+            echo "SHA_${r^^}=$s" >> "$GITHUB_ENV"
+          done
+
+          # every symlink into the sibling repos must resolve now
+          bad=0
+          while IFS= read -r l; do
+            if [ -e "$l" ]; then echo "ok   $l -> $(readlink "$l")"; else echo "::error::dangling $l -> $(readlink "$l")"; bad=1; fi
+          done < <(find "$K" -type l -lname '*sm8650-*' -not -path '*/.git/*')
+          [ "$bad" = 0 ]
+
+          # full history: KSU derives its version code from the commit count (30700 + rev-list --count)
+          git clone -q --filter=blob:none "https://github.com/$KSU_REPO" "$W/ksu"
+          git -C "$W/ksu" fetch -q --tags origin "$KSU_REF"
+          git -C "$W/ksu" checkout -q FETCH_HEAD
+          n=$(git -C "$W/ksu" rev-list --count HEAD)
+          echo "ksu: $(git -C "$W/ksu" rev-parse HEAD) commits=$n => version code $((30700 + n))"
+          { echo "KSU_VERSION=$((30700 + n))"; echo "SHA_KSU=$(git -C "$W/ksu" rev-parse HEAD)"; } >> "$GITHUB_ENV"
+
+          git init -q "$W/susfs"
+          git -C "$W/susfs" fetch -q --depth 1 https://gitlab.com/simonpunk/susfs4ksu.git "$SUSFS_REF"
+          git -C "$W/susfs" checkout -q FETCH_HEAD
+          v=$(sed -n 's/^#define SUSFS_VERSION "\(.*\)"/\1/p' "$W/susfs/kernel_patches/include/linux/susfs.h")
+          echo "susfs: $(git -C "$W/susfs" rev-parse HEAD) $v"
+          { echo "SUSFS_VERSION=$v"; echo "SHA_SUSFS=$(git -C "$W/susfs" rev-parse HEAD)"; } >> "$GITHUB_ENV"
+
+      - name: Integrate SUSFS and KernelSU
+        working-directory: /mnt/k/kernel/oneplus/sm8650
+        run: |
+          set -euo pipefail
+          p=$(ls "$W"/susfs/kernel_patches/50_add_susfs_in_*.patch)
+          [ "$(wc -l <<<"$p")" = 1 ] || { echo "::error::expected one kernel patch, got: $p"; exit 1; }
+          cp "$W"/susfs/kernel_patches/fs/* fs/
+          cp "$W"/susfs/kernel_patches/include/linux/* include/linux/
+          # YAAP keeps linux_binprm on the stack in do_execveat_common(); see the script
+          python3 "$GITHUB_WORKSPACE/scripts/adapt_susfs_patch.py" . "$p" > "$W/susfs-yaap.patch"
+          rc=0
+          patch -p1 --forward --no-backup-if-mismatch < "$W/susfs-yaap.patch" || rc=$?
+          rej=$(find . -name '*.rej' -not -path './.git/*')
+          if [ "$rc" != 0 ] || [ -n "$rej" ]; then
+            echo "::error::the SUSFS patch does not apply to this kernel (patch exit $rc; rejects: ${rej:-none})"
+            for f in $rej; do echo "--- $f"; cat "$f"; done
+            exit 1
+          fi
+
+          # A rebuilt kernel has a new module signing key, so modules the ROM signed count as unsigned
+          # and may no longer export "protected" symbols (Wi-Fi etc. would not load). SUSFS README, step 11.
+          rm -fv android/abi_gki_protected_exports_*
+
+          ln -sfn "$W/ksu/kernel" drivers/kernelsu
+          echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+          sed -i '$i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+      - name: Config (gki_defconfig + device tree fragments + KSU/SUSFS built in)
+        working-directory: /mnt/k/kernel/oneplus/sm8650
+        run: |
+          set -euo pipefail
+          mkdir out
+          make O=out gki_defconfig
+          c=arch/arm64/configs
+          scripts/kconfig/merge_config.sh -m -O out out/.config \
+            $c/vendor/pineapple_GKI.config $c/vendor/oplus/pineapple_GKI.config $c/vendor/oplus/waffle.config
+          # SUSFS is one of KernelSU's hook methods (a Kconfig choice) and needs KernelSU built in, not =m
+          scripts/config --file out/.config -e KSU -d KSU_TRACEPOINT_HOOK -e KSU_SUSFS
+          make O=out olddefconfig
+          grep -E '^CONFIG_(KSU|LTO_CLANG_THIN|MODVERSIONS|MODULE_SIG|AUTOFDO_CLANG)' out/.config
+          for o in KSU KSU_SUSFS LTO_CLANG_THIN MODVERSIONS; do
+            grep -qx "CONFIG_$o=y" out/.config || { echo "::error::CONFIG_$o is not =y"; exit 1; }
+          done
+
+      - name: Kernel (Image, ThinLTO)
+        working-directory: /mnt/k/kernel/oneplus/sm8650
+        run: |
+          set -euo pipefail
+          make O=out -j"$(nproc)" Image
+          ls -l out/arch/arm64/boot/Image
+
+      - name: Check against the ROM's kernel
+        id: check
+        working-directory: /mnt/k/kernel/oneplus/sm8650
+        env:
+          WANT_REL: ${{ steps.k.outputs.rel }}
+          DAY: ${{ steps.rom.outputs.day }}
+        run: |
+          set -euo pipefail
+          # 1. same release string, or none of the ROM's modules load (vermagic)
+          rel=$(cat out/include/config/kernel.release)
+          echo "kernel release: $rel (ROM: $WANT_REL)"
+          [ "$rel" = "$WANT_REL" ] || { echo "::error::kernel release '$rel' differs from the ROM's '$WANT_REL'"; exit 1; }
+          LC_ALL=C grep -a -m1 -o 'Linux version [0-9][[:print:]]*' out/arch/arm64/boot/Image | head -n1 | tee "$W/built-kver.txt"
+
+          # 2. same symbol CRCs (CONFIG_MODVERSIONS). Reference: the kernelsu.ko the ROM developer built
+          #    inside this ROM build -- every symbol it imports must have the same CRC in our vmlinux.
+          abi=unverified
+          tag="${DAY:0:4}-${DAY:4:2}-${DAY:6:2}"
+          if curl -fsSL --retry 3 -o "$W/ref.ko" "https://github.com/$REFERENCE_LKM_REPO/releases/download/$tag/kernelsu.ko"; then
+            vm=$(modinfo -F vermagic "$W/ref.ko")
+            echo "reference module: $REFERENCE_LKM_REPO $tag, vermagic: $vm"
+            if [ "${vm%% *}" = "$rel" ]; then
+              modprobe --dump-modversions "$W/ref.ko" | awk '{print $2, tolower($1)}' | LC_ALL=C sort > "$W/want.crc"
+              awk '{print $2, tolower($1)}' out/vmlinux.symvers | LC_ALL=C sort > "$W/have.crc"
+              test -s "$W/want.crc"
+              LC_ALL=C comm -23 "$W/want.crc" "$W/have.crc" > "$W/diff.crc"
+              echo "symbols checked: $(wc -l < "$W/want.crc"), differing: $(wc -l < "$W/diff.crc")"
+              if [ -s "$W/diff.crc" ]; then
+                abi=mismatch
+                echo "::error::symbol CRCs differ from the ROM's kernel; its modules would not load"
+                while read -r s c; do echo "  $s want $c have $(awk -v s="$s" '$1==s{print $2}' "$W/have.crc")"; done < "$W/diff.crc"
+              else
+                abi=ok
+              fi
+            else
+              echo "::warning::reference module is for another kernel ($vm); CRCs not checked"
+            fi
+          else
+            echo "::warning::no reference kernelsu.ko for $tag in $REFERENCE_LKM_REPO; CRCs not checked"
+          fi
+          echo "abi=$abi" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Repack boot.img
+        id: pack
+        env:
+          DAY: ${{ steps.rom.outputs.day }}
+          ABI: ${{ steps.check.outputs.abi }}
+          ROM: ${{ steps.rom.outputs.rom }}
+          KERNEL_SHA: ${{ steps.k.outputs.sha }}
+          KSU_REPO: ${{ inputs.ksu_repo }}
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/dist"
+          name="boot-waffle-$DAY-bakasu$KSU_VERSION-susfs$SUSFS_VERSION"
+          [ "$ABI" = mismatch ] && name="DO-NOT-FLASH-$name"
+          mkdir -p "$W/repack" && cd "$W/repack"
+          magiskboot unpack "$W/stock/boot.img"
+          cp "$K/out/arch/arm64/boot/Image" kernel
+          magiskboot repack "$W/stock/boot.img" "$out/$name.img"
+          # read it back: the new image must carry exactly our kernel and still fit the partition
+          mkdir -p "$W/verify" && cd "$W/verify"
+          magiskboot unpack "$out/$name.img"
+          cmp kernel "$K/out/arch/arm64/boot/Image"
+          [ "$(stat -c %s "$out/$name.img")" -le "$(stat -c %s "$W/stock/boot.img")" ]
+
+          cp "$W/stock/boot.img" "$out/stock-boot-$DAY.img"
+          [ -f "$W/stock/init_boot.img" ] && cp "$W/stock/init_boot.img" "$out/stock-init_boot-$DAY.img"
+          cp "$K/out/.config" "$out/kernel.config"
+          # userspace side of SUSFS, from the same commit as the kernel side
+          (cd "$W/susfs/ksu_module_susfs" && zip -qr9 "$out/ksu_module_susfs-$SUSFS_VERSION.zip" .)
+          {
+            echo "ROM:           $ROM"
+            echo "Kernel:        https://github.com/$KERNEL_REPO/commit/$KERNEL_SHA"
+            echo "Oplus drivers: https://github.com/$KERNEL_REPO-modules/commit/$SHA_MODULES"
+            echo "Devicetrees:   https://github.com/$KERNEL_REPO-devicetrees/commit/$SHA_DEVICETREES"
+            echo "KernelSU:      https://github.com/$KSU_REPO/commit/$SHA_KSU (version code $KSU_VERSION)"
+            echo "SUSFS:         https://gitlab.com/simonpunk/susfs4ksu/-/commit/$SHA_SUSFS ($SUSFS_VERSION)"
+            echo "ROM kernel:    $(cat "$W/kver.txt")"
+            echo "This kernel:   $(cat "$W/built-kver.txt")"
+            echo "Symbol CRC check against the ROM's kernel: $ABI"
+            echo
+            (cd "$out" && sha256sum -- *.img *.zip)
+          } > "$out/BUILD-INFO.txt"
+          cat "$out/BUILD-INFO.txt"
+          { echo '```'; cat "$out/BUILD-INFO.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.name }}
+          path: dist/
+
+      - name: Release
+        if: inputs.publish_release && steps.check.outputs.abi != 'mismatch'
+        env:
+          TAG: ${{ steps.pack.outputs.name }}-${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$TAG" --notes-file dist/BUILD-INFO.txt
+
+      - name: Fail on a symbol CRC mismatch
+        if: steps.check.outputs.abi == 'mismatch'
+        run: |
+          echo "::error::The image was built but does not match the ROM's module ABI. Do not flash it."
+          exit 1
