@@ -8,8 +8,8 @@ name: Build YAAP waffle kernel (BakaSU + SUSFS built in)
 # - the real Oplus driver / devicetree repos checked out next to the kernel, where the kernel's
 #   symlinks expect them (kernel/oneplus/sm8650{,-modules,-devicetrees}) -- no stubs
 # - config = gki_defconfig + the device tree's fragments, same clang build as the ROM, ThinLTO
-# - same kernel release string (vermagic), checked; symbol CRCs checked against the ROM
-#   developer's own kernelsu.ko for that ROM build
+# - same kernel release string (vermagic), checked; symbol CRCs checked against the CRCs the
+#   ROM's own modules (vendor_boot, vendor_dlkm) expect
 
 on:
   workflow_dispatch:
@@ -52,8 +52,6 @@ env:
   CLANG_BUILD: '15071444'
   MAGISK_VERSION: v31.1
   PAYLOAD_DUMPER_VERSION: 2.1.0
-  # where the ROM developer publishes the kernelsu.ko built inside each ROM build (tag = ROM date)
-  REFERENCE_LKM_REPO: RealJohnGalt/ksu-lkm
 
 jobs:
   build:
@@ -85,10 +83,10 @@ jobs:
       - name: Deps (packages, payload-dumper-go, magiskboot)
         run: |
           set -euxo pipefail
-          # dwarves (pahole) for DEBUG_INFO_BTF; kmod for modinfo / modprobe --dump-modversions
+          # dwarves (pahole) for DEBUG_INFO_BTF; erofs-utils / cpio / lz4 to read the ROM's modules
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            bc bison flex libssl-dev libelf-dev dwarves kmod patch unzip zip
+            bc bison flex libssl-dev libelf-dev dwarves patch unzip zip erofs-utils cpio lz4
           mkdir -p "$RUNNER_TEMP/bin"
           v=$PAYLOAD_DUMPER_VERSION
           curl -fsSL --retry 3 "https://github.com/ssut/payload-dumper-go/releases/download/$v/payload-dumper-go_${v}_linux_amd64.tar.gz" \
@@ -139,9 +137,9 @@ jobs:
         id: stock
         with:
           path: /mnt/k/stock
-          key: stock-v1-${{ steps.rom.outputs.rom }}
+          key: stock-v2-${{ steps.rom.outputs.rom }}
 
-      - name: Stock boot.img / init_boot.img from the OTA
+      - name: Stock boot.img / init_boot.img and the ROM's modules from the OTA
         if: steps.stock.outputs.cache-hit != 'true'
         env:
           URL: ${{ steps.rom.outputs.url }}
@@ -149,7 +147,8 @@ jobs:
           set -euxo pipefail
           cd "$W"
           curl -fSL --retry 3 -o ota.zip "$URL"
-          payload-dumper-go -p boot,init_boot -o otaout ota.zip
+          # vendor_boot / vendor_dlkm hold the ROM's kernel modules, used by the CRC check
+          payload-dumper-go -p boot,init_boot,vendor_boot,vendor_dlkm -o otaout ota.zip
           rm ota.zip
           mv otaout/*.img stock/
           ls -l stock
@@ -160,7 +159,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: /mnt/k/stock
-          key: stock-v1-${{ steps.rom.outputs.rom }}
+          key: stock-v2-${{ steps.rom.outputs.rom }}
 
       - name: Kernel commit of the ROM
         id: k
@@ -336,7 +335,6 @@ jobs:
         working-directory: /mnt/k/kernel/oneplus/sm8650
         env:
           WANT_REL: ${{ steps.k.outputs.rel }}
-          DAY: ${{ steps.rom.outputs.day }}
         run: |
           set -euo pipefail
           # 1. same release string, or none of the ROM's modules load (vermagic)
@@ -345,32 +343,40 @@ jobs:
           [ "$rel" = "$WANT_REL" ] || { echo "::error::kernel release '$rel' differs from the ROM's '$WANT_REL'"; exit 1; }
           LC_ALL=C grep -a -m1 -o 'Linux version [0-9][[:print:]]*' out/arch/arm64/boot/Image | head -n1 | tee "$W/built-kver.txt"
 
-          # 2. same symbol CRCs (CONFIG_MODVERSIONS). Reference: the kernelsu.ko the ROM developer built
-          #    inside this ROM build -- every symbol it imports must have the same CRC in our vmlinux.
-          abi=unverified
-          tag="${DAY:0:4}-${DAY:4:2}-${DAY:6:2}"
-          if curl -fsSL --retry 3 -o "$W/ref.ko" "https://github.com/$REFERENCE_LKM_REPO/releases/download/$tag/kernelsu.ko"; then
-            vm=$(modinfo -F vermagic "$W/ref.ko")
-            echo "reference module: $REFERENCE_LKM_REPO $tag, vermagic: $vm"
-            if [ "${vm%% *}" = "$rel" ]; then
-              modprobe --dump-modversions "$W/ref.ko" | awk '{print $2, tolower($1)}' | LC_ALL=C sort > "$W/want.crc"
-              awk '{print $2, tolower($1)}' out/vmlinux.symvers | LC_ALL=C sort > "$W/have.crc"
-              test -s "$W/want.crc"
-              LC_ALL=C comm -23 "$W/want.crc" "$W/have.crc" > "$W/diff.crc"
-              echo "symbols checked: $(wc -l < "$W/want.crc"), differing: $(wc -l < "$W/diff.crc")"
-              if [ -s "$W/diff.crc" ]; then
-                abi=mismatch
-                echo "::error::symbol CRCs differ from the ROM's kernel; its modules would not load"
-                while read -r s c; do echo "  $s want $c have $(awk -v s="$s" '$1==s{print $2}' "$W/have.crc")"; done < "$W/diff.crc"
-              else
-                abi=ok
-              fi
-            else
-              echo "::warning::reference module is for another kernel ($vm); CRCs not checked"
+          # 2. same symbol CRCs (CONFIG_MODVERSIONS): every CRC the ROM's own modules expect from
+          #    vmlinux must be the CRC this kernel exports, or the kernel refuses that module.
+          #    (KernelSU LKMs cannot serve as reference: they ship an empty __versions table.)
+          mods="$W/rom-modules"
+          mkdir -p "$mods"
+          # Reading the modules out of the images is best effort: a tooling problem here must not
+          # hide the build result. It ends in "unverified", not in a failed step.
+          (
+            set +e
+            if [ -s "$W/stock/vendor_boot.img" ]; then
+              mkdir -p "$W/vb" && cd "$W/vb" && magiskboot unpack "$W/stock/vendor_boot.img"
+              find "$W/vb" -type f -exec ls -l {} +
+              n=0
+              while IFS= read -r c; do
+                n=$((n + 1)); d="$mods/vendor_boot-$n"; mkdir -p "$d"
+                (cd "$d" && cpio -idm --quiet --no-absolute-filenames '*.ko' < "$c") \
+                  || (cd "$d" && lz4 -dc "$c" | cpio -idm --quiet --no-absolute-filenames '*.ko')
+              done < <(find "$W/vb" -type f -name '*cpio*')
             fi
-          else
-            echo "::warning::no reference kernelsu.ko for $tag in $REFERENCE_LKM_REPO; CRCs not checked"
-          fi
+            if [ -s "$W/stock/vendor_dlkm.img" ]; then
+              sudo fsck.erofs --extract="$mods/vendor_dlkm" "$W/stock/vendor_dlkm.img" > /dev/null
+              sudo chown -R "$USER" "$mods"
+            fi
+            for d in "$mods"/*/; do echo "$d: $(find "$d" -name '*.ko' | wc -l) modules"; done
+            exit 0
+          ) || true
+          python3 "$GITHUB_WORKSPACE/scripts/check_module_crcs.py" out/vmlinux.symvers "$mods" > "$W/abi.txt" || true
+          cat "$W/abi.txt"
+          abi=$(sed -n 's/^RESULT: //p' "$W/abi.txt" | tail -n1)
+          abi=${abi:-unverified}
+          case "$abi" in
+            mismatch)   echo "::error::symbol CRCs differ from what the ROM's modules expect; those modules would not load" ;;
+            unverified) echo "::warning::no ROM module could be read; symbol CRCs were not checked" ;;
+          esac
           echo "abi=$abi" | tee -a "$GITHUB_OUTPUT"
 
       - name: Repack boot.img
@@ -399,6 +405,7 @@ jobs:
           cp "$W/stock/boot.img" "$out/stock-boot-$DAY.img"
           [ -f "$W/stock/init_boot.img" ] && cp "$W/stock/init_boot.img" "$out/stock-init_boot-$DAY.img"
           cp "$K/out/.config" "$out/kernel.config"
+          cp "$W/abi.txt" "$out/MODULE-CRC-CHECK.txt"
           # userspace side of SUSFS, from the same commit as the kernel side
           (cd "$W/susfs/ksu_module_susfs" && zip -qr9 "$out/ksu_module_susfs-$SUSFS_VERSION.zip" .)
           {
@@ -410,7 +417,7 @@ jobs:
             echo "SUSFS:         https://gitlab.com/simonpunk/susfs4ksu/-/commit/$SHA_SUSFS ($SUSFS_VERSION)"
             echo "ROM kernel:    $(cat "$W/kver.txt")"
             echo "This kernel:   $(cat "$W/built-kver.txt")"
-            echo "Symbol CRC check against the ROM's kernel: $ABI"
+            echo "Symbol CRC check against the ROM's modules: $ABI (details in MODULE-CRC-CHECK.txt)"
             echo
             (cd "$out" && sha256sum -- *.img *.zip)
           } > "$out/BUILD-INFO.txt"

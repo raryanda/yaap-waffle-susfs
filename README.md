@@ -28,9 +28,10 @@ The image only fits the exact ROM build it was made for (the file name carries t
   `fs/exec.c` that does not fit YAAP's kernel.
 - Builds with the ROM's config fragments and the ROM's clang, plus `CONFIG_KSU=y` and
   `CONFIG_KSU_SUSFS=y`.
-- Checks the result against the ROM's kernel: same release string, and same symbol CRCs for every
-  symbol the ROM developer's own `kernelsu.ko` imports. On a CRC mismatch the run fails and the
-  image is named `DO-NOT-FLASH-…`.
+- Checks the result against the ROM: same kernel release string, and for every symbol the ROM's
+  own modules (from the OTA's `vendor_boot` and `vendor_dlkm`) import from the kernel, the same
+  CRC (`scripts/check_module_crcs.py`). On a CRC mismatch the run fails and the image is named
+  `DO-NOT-FLASH-…`; if no module could be read, `BUILD-INFO.txt` says `unverified`.
 
 ## Artifact contents
 
@@ -40,7 +41,7 @@ The image only fits the exact ROM build it was made for (the file name carries t
 | `stock-boot-<date>.img` | the ROM's original `boot`, to go back |
 | `stock-init_boot-<date>.img` | the ROM's original `init_boot`, to remove the LKM patch |
 | `ksu_module_susfs-<ver>.zip` | SUSFS userspace module, same version as the kernel side |
-| `BUILD-INFO.txt`, `kernel.config` | exact sources, check result, checksums |
+| `BUILD-INFO.txt`, `MODULE-CRC-CHECK.txt`, `kernel.config` | exact sources, check result, checksums |
 
 ## Flash
 
