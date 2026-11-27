@@ -26,6 +26,10 @@ The image only fits the exact ROM build it was made for (the file name carries t
   expect them.
 - Applies the SUSFS kernel patch. `scripts/adapt_susfs_patch.py` adjusts the one hunk in
   `fs/exec.c` that does not fit YAAP's kernel.
+- Fixes a SUSFS bug (`scripts/fix_susfs_sus_type.py`): with KernelSU's "SELinux Hide" on, SUSFS
+  also hid stock SELinux types that share a hash bucket with a KernelSU type. On this ROM that
+  hit `isolated_app`, so no browser or WebView could load a page. `BUILD-INFO.txt` says whether
+  the fix was applied.
 - Builds with the ROM's config fragments and the ROM's clang, plus `CONFIG_KSU=y` and
   `CONFIG_KSU_SUSFS=y`.
 - Checks the result against the ROM: same kernel release string, and for every symbol the ROM's

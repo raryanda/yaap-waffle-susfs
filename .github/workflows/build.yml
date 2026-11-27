@@ -287,6 +287,9 @@ jobs:
           [ "$(wc -l <<<"$p")" = 1 ] || { echo "::error::expected one kernel patch, got: $p"; exit 1; }
           cp "$W"/susfs/kernel_patches/fs/* fs/
           cp "$W"/susfs/kernel_patches/include/linux/* include/linux/
+          # SUSFS <= v2.4.0 hides stock SELinux types that share a hash bucket with a KernelSU type
+          # (here isolated_app, which broke every browser renderer); see the script
+          python3 "$GITHUB_WORKSPACE/scripts/fix_susfs_sus_type.py" . | tee "$W/susfs-fix.txt"
           # YAAP keeps linux_binprm on the stack in do_execveat_common(); see the script
           python3 "$GITHUB_WORKSPACE/scripts/adapt_susfs_patch.py" . "$p" > "$W/susfs-yaap.patch"
           rc=0
@@ -415,6 +418,7 @@ jobs:
             echo "Devicetrees:   https://github.com/$KERNEL_REPO-devicetrees/commit/$SHA_DEVICETREES"
             echo "KernelSU:      https://github.com/$KSU_REPO/commit/$SHA_KSU (version code $KSU_VERSION)"
             echo "SUSFS:         https://gitlab.com/simonpunk/susfs4ksu/-/commit/$SHA_SUSFS ($SUSFS_VERSION)"
+            echo "SELinux Hide fix (scripts/fix_susfs_sus_type.py): $(cat "$W/susfs-fix.txt")"
             echo "ROM kernel:    $(cat "$W/kver.txt")"
             echo "This kernel:   $(cat "$W/built-kver.txt")"
             echo "Symbol CRC check against the ROM's modules: $ABI (details in MODULE-CRC-CHECK.txt)"
