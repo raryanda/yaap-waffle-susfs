@@ -425,22 +425,15 @@ jobs:
           cat "$out/BUILD-INFO.txt"
           { echo '```'; cat "$out/BUILD-INFO.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
+          # zip the release
+          mkdir -p "$W/release"
+          (cd "$out" && zip -q9 "$W/release/$name.zip" -- *)
+          unzip -l "$W/release/$name.zip"
+
           # text of the release page (only used with publish_release)
           readme="https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md"
           {
-            echo "Kernel for **${ROM%.zip}** (OnePlus 12) with BakaSU $KSU_VERSION and SUSFS $SUSFS_VERSION built in."
-            echo
-            echo "It only fits this exact ROM build. Read the [flashing instructions]($readme#flash) first."
-            echo
-            echo "| File | Use |"
-            echo "| --- | --- |"
-            echo "| \`$name.img\` | the kernel, flash to \`boot\` |"
-            echo "| \`ksu_module_susfs-$SUSFS_VERSION.zip\` (Optional) | SUSFS userspace module, install in the root manager |"
-            echo "| \`BUILD-INFO.txt\` | sources, check result and checksums (same as below) |"
-            echo
-            echo '```'
-            cat "$out/BUILD-INFO.txt"
-            echo '```'
+            echo "SHA-256:\`$(sha256sum "$W/release/$name.zip" | cut -d' ' -f1)\`"
           } > "$W/release-notes.md"
           {
             echo "name=$name"
@@ -455,11 +448,12 @@ jobs:
       - name: Release
         if: inputs.publish_release && steps.check.outputs.abi != 'mismatch'
         env:
+          NAME: ${{ steps.pack.outputs.name }}
           TAG: ${{ steps.pack.outputs.name }}-${{ github.run_number }}
           TITLE: ${{ steps.pack.outputs.title }}
         run: |
           set -euo pipefail
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          gh release create "$TAG" "$W/release/$NAME.zip" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "$TITLE" --notes-file "$W/release-notes.md"
 
       - name: Fail on a symbol CRC mismatch

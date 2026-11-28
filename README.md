@@ -12,6 +12,8 @@ unable to boot until the stock one is flashed back; you do this at your own risk
 
 ## Release files
 
+Each release is one zip, `boot-waffle-<date>-bakasu<ver>-susfs<ver>.zip`. Unpack it to get:
+
 | File | Use |
 | --- | --- |
 | `boot-waffle-<date>-bakasu<ver>-susfs<ver>.img` | the kernel, flash to `boot` |
