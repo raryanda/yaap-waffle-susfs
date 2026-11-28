@@ -450,7 +450,7 @@ jobs:
         if: inputs.publish_release && steps.check.outputs.abi != 'mismatch'
         env:
           NAME: ${{ steps.pack.outputs.name }}
-          TAG: ${{ steps.pack.outputs.name }}-${{ github.run_number }}
+          TAG: ${{ steps.pack.outputs.name }}
           TITLE: ${{ steps.pack.outputs.title }}
         run: |
           set -euo pipefail
