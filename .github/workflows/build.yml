@@ -431,9 +431,10 @@ jobs:
           unzip -l "$W/release/$name.zip"
 
           # text of the release page (only used with publish_release)
-          readme="https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md"
           {
-            echo "SHA-256:\`$(sha256sum "$W/release/$name.zip" | cut -d' ' -f1)\`"
+            echo "- YAAP Kernel [\`${KERNEL_SHA:0:8}\`](https://github.com/$KERNEL_REPO/commit/$KERNEL_SHA)"
+            echo "- BakaSU [\`${SHA_KSU:0:8}\`](https://github.com/$KSU_REPO/commit/$SHA_KSU)"
+            echo "- SUSFS [\`${SHA_SUSFS:0:8}\`](https://gitlab.com/simonpunk/susfs4ksu/-/commit/$SHA_SUSFS)"
           } > "$W/release-notes.md"
           {
             echo "name=$name"
