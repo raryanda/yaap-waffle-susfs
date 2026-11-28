@@ -139,7 +139,7 @@ jobs:
           path: /mnt/k/stock
           key: stock-v2-${{ steps.rom.outputs.rom }}
 
-      - name: Stock boot.img / init_boot.img and the ROM's modules from the OTA
+      - name: Stock boot.img and the ROM's modules from the OTA
         if: steps.stock.outputs.cache-hit != 'true'
         env:
           URL: ${{ steps.rom.outputs.url }}
@@ -148,7 +148,7 @@ jobs:
           cd "$W"
           curl -fSL --retry 3 -o ota.zip "$URL"
           # vendor_boot / vendor_dlkm hold the ROM's kernel modules, used by the CRC check
-          payload-dumper-go -p boot,init_boot,vendor_boot,vendor_dlkm -o otaout ota.zip
+          payload-dumper-go -p boot,vendor_boot,vendor_dlkm -o otaout ota.zip
           rm ota.zip
           mv otaout/*.img stock/
           ls -l stock
@@ -405,10 +405,6 @@ jobs:
           cmp kernel "$K/out/arch/arm64/boot/Image"
           [ "$(stat -c %s "$out/$name.img")" -le "$(stat -c %s "$W/stock/boot.img")" ]
 
-          cp "$W/stock/boot.img" "$out/stock-boot-$DAY.img"
-          [ -f "$W/stock/init_boot.img" ] && cp "$W/stock/init_boot.img" "$out/stock-init_boot-$DAY.img"
-          cp "$K/out/.config" "$out/kernel.config"
-          cp "$W/abi.txt" "$out/MODULE-CRC-CHECK.txt"
           # userspace side of SUSFS, from the same commit as the kernel side
           (cd "$W/susfs/ksu_module_susfs" && zip -qr9 "$out/ksu_module_susfs-$SUSFS_VERSION.zip" .)
           {
@@ -421,13 +417,35 @@ jobs:
             echo "SELinux Hide fix (scripts/fix_susfs_sus_type.py): $(cat "$W/susfs-fix.txt")"
             echo "ROM kernel:    $(cat "$W/kver.txt")"
             echo "This kernel:   $(cat "$W/built-kver.txt")"
-            echo "Symbol CRC check against the ROM's modules: $ABI (details in MODULE-CRC-CHECK.txt)"
+            echo "Symbol CRC check against the ROM's modules: $ABI"
+            grep -E '^(modules found|distinct vmlinux symbols)' "$W/abi.txt" | sed 's/^/  /' || true
             echo
             (cd "$out" && sha256sum -- *.img *.zip)
           } > "$out/BUILD-INFO.txt"
           cat "$out/BUILD-INFO.txt"
           { echo '```'; cat "$out/BUILD-INFO.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+          # text of the release page (only used with publish_release)
+          readme="https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md"
+          {
+            echo "Kernel for **${ROM%.zip}** (OnePlus 12) with BakaSU $KSU_VERSION and SUSFS $SUSFS_VERSION built in."
+            echo
+            echo "It only fits this exact ROM build. Read the [flashing instructions]($readme#flash) first."
+            echo
+            echo "| File | Use |"
+            echo "| --- | --- |"
+            echo "| \`$name.img\` | the kernel, flash to \`boot\` |"
+            echo "| \`ksu_module_susfs-$SUSFS_VERSION.zip\` (Optional) | SUSFS userspace module, install in the root manager |"
+            echo "| \`BUILD-INFO.txt\` | sources, check result and checksums (same as below) |"
+            echo
+            echo '```'
+            cat "$out/BUILD-INFO.txt"
+            echo '```'
+          } > "$W/release-notes.md"
+          {
+            echo "name=$name"
+            echo "title=YAAP waffle $DAY: BakaSU $KSU_VERSION + SUSFS $SUSFS_VERSION"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -438,10 +456,11 @@ jobs:
         if: inputs.publish_release && steps.check.outputs.abi != 'mismatch'
         env:
           TAG: ${{ steps.pack.outputs.name }}-${{ github.run_number }}
+          TITLE: ${{ steps.pack.outputs.title }}
         run: |
           set -euo pipefail
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "$TAG" --notes-file dist/BUILD-INFO.txt
+            --title "$TITLE" --notes-file "$W/release-notes.md"
 
       - name: Fail on a symbol CRC mismatch
         if: steps.check.outputs.abi == 'mismatch'
