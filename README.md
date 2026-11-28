@@ -1,7 +1,5 @@
 # YAAP kernel for OnePlus 12 with BakaSU + SUSFS
 
-## [Download: Releases page](https://github.com/raryanda/yaap-waffle-susfs/releases)
-
 The stock kernel of [YAAP](https://yaaprom.org) for the OnePlus 12 (waffle), rebuilt with KernelSU
 ([BakaSU](https://github.com/Baka-SU/BakaSU)) and
 [SUSFS](https://gitlab.com/simonpunk/susfs4ksu) compiled in.
