@@ -1,7 +1,8 @@
-name: Build YAAP waffle kernel (BakaSU + SUSFS built in)
+name: Build YAAP waffle kernel (KernelSU + SUSFS built in)
+run-name: YAAP waffle kernel, ${{ inputs.ksu }} + SUSFS
 
-# Rebuilds the kernel of a YAAP OnePlus 12 (waffle) ROM build with KernelSU (BakaSU) and SUSFS
-# compiled in, and repacks it into that ROM's boot.img.
+# Rebuilds the kernel of a YAAP OnePlus 12 (waffle) ROM build with a KernelSU fork (BakaSU or
+# SukiSU Nova) and SUSFS compiled in, and repacks it into that ROM's boot.img.
 #
 # The build mirrors the ROM's own kernel build so the ROM's modules keep loading:
 # - kernel commit taken from the ROM's boot.img ("Linux version 6.1.x-@<hash>")
@@ -18,14 +19,19 @@ on:
         description: YAAP waffle OTA zip to build for. Empty = newest in yaap/ota-info. Must be the build installed on the phone.
         type: string
         default: ''
+      ksu:
+        description: KernelSU fork to build in. The phone needs that fork's manager app.
+        type: choice
+        options: [bakasu, sukisu-nova]
+        default: bakasu
       ksu_repo:
-        description: KernelSU fork with native SUSFS support (CONFIG_KSU_SUSFS)
+        description: Override the fork's GitHub repo (owner/name). Empty = Baka-SU/BakaSU or SukiSU-Nova/SukiSU-Nova.
         type: string
-        default: Baka-SU/BakaSU
+        default: ''
       ksu_ref:
-        description: branch/tag/sha in ksu_repo. Version code = 30700 + commit count; the manager app must be at least as new.
+        description: Override the branch/tag/sha in that repo. Empty = main (bakasu) or builtin (sukisu-nova).
         type: string
-        default: main
+        default: ''
       susfs_ref:
         description: branch/tag/sha in gitlab.com/simonpunk/susfs4ksu (must be a gki-android14-6.1 line)
         type: string
@@ -233,8 +239,9 @@ jobs:
           KERNEL_SHA: ${{ steps.k.outputs.sha }}
           ROM_TS: ${{ steps.rom.outputs.ts }}
           YAAP_BRANCH: ${{ inputs.yaap_branch }}
-          KSU_REPO: ${{ inputs.ksu_repo }}
-          KSU_REF: ${{ inputs.ksu_ref }}
+          KSU_FLAVOR: ${{ inputs.ksu }}
+          KSU_REPO_IN: ${{ inputs.ksu_repo }}
+          KSU_REF_IN: ${{ inputs.ksu_ref }}
           SUSFS_REF: ${{ inputs.susfs_ref }}
         run: |
           set -euo pipefail
@@ -264,13 +271,28 @@ jobs:
           done < <(find "$K" -type l -lname '*sm8650-*' -not -path '*/.git/*')
           [ "$bad" = 0 ]
 
-          # full history: KSU derives its version code from the commit count (30700 + rev-list --count)
-          git clone -q --filter=blob:none "https://github.com/$KSU_REPO" "$W/ksu"
-          git -C "$W/ksu" fetch -q --tags origin "$KSU_REF"
+          # Both forks support SUSFS natively (CONFIG_KSU_SUSFS) when built in. SukiSU Nova keeps
+          # that variant on its "builtin" branch; its "main" branch is the LKM.
+          case "$KSU_FLAVOR" in
+            bakasu)      repo=Baka-SU/BakaSU;          ref=main;    label=BakaSU;        slug=bakasu ;;
+            sukisu-nova) repo=SukiSU-Nova/SukiSU-Nova; ref=builtin; label='SukiSU Nova'; slug=sukisunova ;;
+            *) echo "::error::unknown ksu '$KSU_FLAVOR'"; exit 1 ;;
+          esac
+          repo=${KSU_REPO_IN:-$repo}
+          ref=${KSU_REF_IN:-$ref}
+          # Full history and the default branch as a local branch: the forks derive their version
+          # code from a commit count (BakaSU: of HEAD, SukiSU Nova: of main). The code that ends
+          # up in the kernel is read back after the build.
+          git clone -q --filter=blob:none "https://github.com/$repo" "$W/ksu"
+          git -C "$W/ksu" fetch -q --tags origin "$ref"
           git -C "$W/ksu" checkout -q FETCH_HEAD
-          n=$(git -C "$W/ksu" rev-list --count HEAD)
-          echo "ksu: $(git -C "$W/ksu" rev-parse HEAD) commits=$n => version code $((30700 + n))"
-          { echo "KSU_VERSION=$((30700 + n))"; echo "SHA_KSU=$(git -C "$W/ksu" rev-parse HEAD)"; } >> "$GITHUB_ENV"
+          echo "ksu: $label, $repo@$ref = $(git -C "$W/ksu" rev-parse HEAD)"
+          {
+            echo "KSU_REPO=$repo"
+            echo "KSU_LABEL=$label"
+            echo "KSU_SLUG=$slug"
+            echo "SHA_KSU=$(git -C "$W/ksu" rev-parse HEAD)"
+          } >> "$GITHUB_ENV"
 
           git init -q "$W/susfs"
           git -C "$W/susfs" fetch -q --depth 1 https://gitlab.com/simonpunk/susfs4ksu.git "$SUSFS_REF"
@@ -318,7 +340,9 @@ jobs:
           c=arch/arm64/configs
           scripts/kconfig/merge_config.sh -m -O out out/.config \
             $c/vendor/pineapple_GKI.config $c/vendor/oplus/pineapple_GKI.config $c/vendor/oplus/waffle.config
-          # SUSFS is one of KernelSU's hook methods (a Kconfig choice) and needs KernelSU built in, not =m
+          # SUSFS needs KernelSU built in, not =m. In BakaSU it is one of the hook methods (a Kconfig
+          # choice whose default is the tracepoint hook); SukiSU Nova's builtin branch has no such
+          # choice, and switching off an option that does not exist is a no-op.
           scripts/config --file out/.config -e KSU -d KSU_TRACEPOINT_HOOK -e KSU_SUSFS
           make O=out olddefconfig
           grep -E '^CONFIG_(KSU|LTO_CLANG_THIN|MODVERSIONS|MODULE_SIG|AUTOFDO_CLANG)' out/.config
@@ -332,6 +356,14 @@ jobs:
           set -euo pipefail
           make O=out -j"$(nproc)" Image
           ls -l out/arch/arm64/boot/Image
+          # the version code the fork's own build files compiled in (each fork computes it differently);
+          # the manager app must be at least this new
+          v=$(grep -rhoE --include='.*.cmd' -- '-DKSU_VERSION=[0-9]+' out/drivers/kernelsu | sort -u | cut -d= -f2 || true)
+          if ! [[ "$v" =~ ^[0-9]+$ ]]; then
+            echo "::warning::could not read the KernelSU version code from the build (got: '$v')"
+            v=unknown
+          fi
+          echo "KSU_VERSION=$v" | tee -a "$GITHUB_ENV"
 
       - name: Check against the ROM's kernel
         id: check
@@ -389,11 +421,10 @@ jobs:
           ABI: ${{ steps.check.outputs.abi }}
           ROM: ${{ steps.rom.outputs.rom }}
           KERNEL_SHA: ${{ steps.k.outputs.sha }}
-          KSU_REPO: ${{ inputs.ksu_repo }}
         run: |
           set -euo pipefail
           out="$GITHUB_WORKSPACE/dist"
-          name="boot-waffle-$DAY-bakasu$KSU_VERSION-susfs$SUSFS_VERSION"
+          name="boot-waffle-$DAY-$KSU_SLUG$KSU_VERSION-susfs$SUSFS_VERSION"
           [ "$ABI" = mismatch ] && name="DO-NOT-FLASH-$name"
           mkdir -p "$W/repack" && cd "$W/repack"
           magiskboot unpack "$W/stock/boot.img"
@@ -412,7 +443,7 @@ jobs:
             echo "Kernel:        https://github.com/$KERNEL_REPO/commit/$KERNEL_SHA"
             echo "Oplus drivers: https://github.com/$KERNEL_REPO-modules/commit/$SHA_MODULES"
             echo "Devicetrees:   https://github.com/$KERNEL_REPO-devicetrees/commit/$SHA_DEVICETREES"
-            echo "KernelSU:      https://github.com/$KSU_REPO/commit/$SHA_KSU (version code $KSU_VERSION)"
+            echo "KernelSU:      https://github.com/$KSU_REPO/commit/$SHA_KSU ($KSU_LABEL, version code $KSU_VERSION)"
             echo "SUSFS:         https://gitlab.com/simonpunk/susfs4ksu/-/commit/$SHA_SUSFS ($SUSFS_VERSION)"
             echo "SELinux Hide fix (scripts/fix_susfs_sus_type.py): $(cat "$W/susfs-fix.txt")"
             echo "ROM kernel:    $(cat "$W/kver.txt")"
@@ -433,12 +464,12 @@ jobs:
           # text of the release page (only used with publish_release)
           {
             echo "- YAAP Kernel [\`${KERNEL_SHA:0:8}\`](https://github.com/$KERNEL_REPO/commit/$KERNEL_SHA)"
-            echo "- BakaSU [\`${SHA_KSU:0:8}\`](https://github.com/$KSU_REPO/commit/$SHA_KSU)"
+            echo "- $KSU_LABEL [\`${SHA_KSU:0:8}\`](https://github.com/$KSU_REPO/commit/$SHA_KSU)"
             echo "- SUSFS [\`${SHA_SUSFS:0:8}\`](https://gitlab.com/simonpunk/susfs4ksu/-/commit/$SHA_SUSFS)"
           } > "$W/release-notes.md"
           {
             echo "name=$name"
-            echo "title=YAAP waffle $DAY: BakaSU $KSU_VERSION + SUSFS $SUSFS_VERSION"
+            echo "title=YAAP waffle $DAY: $KSU_LABEL $KSU_VERSION + SUSFS $SUSFS_VERSION"
           } >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
