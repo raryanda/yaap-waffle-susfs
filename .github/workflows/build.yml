@@ -1,8 +1,8 @@
 name: Build YAAP waffle kernel (KernelSU + SUSFS built in)
 run-name: YAAP waffle kernel, ${{ inputs.ksu }} + SUSFS
 
-# Rebuilds the kernel of a YAAP OnePlus 12 (waffle) ROM build with a KernelSU fork (BakaSU or
-# SukiSU Nova) and SUSFS compiled in, and repacks it into that ROM's boot.img.
+# Rebuilds the kernel of a YAAP OnePlus 12 (waffle) ROM build with a KernelSU fork (BakaSU,
+# SukiSU Nova or KernelSU Next) and SUSFS compiled in, and repacks it into that ROM's boot.img.
 #
 # The build mirrors the ROM's own kernel build so the ROM's modules keep loading:
 # - kernel commit taken from the ROM's boot.img ("Linux version 6.1.x-@<hash>")
@@ -22,14 +22,14 @@ on:
       ksu:
         description: KernelSU fork to build in. The phone needs that fork's manager app.
         type: choice
-        options: [bakasu, sukisu-nova]
+        options: [bakasu, sukisu-nova, kernelsu-next]
         default: bakasu
       ksu_repo:
-        description: Override the fork's GitHub repo (owner/name). Empty = Baka-SU/BakaSU or SukiSU-Nova/SukiSU-Nova.
+        description: Override the fork's GitHub repo (owner/name). Empty = Baka-SU/BakaSU, SukiSU-Nova/SukiSU-Nova or pershoot/KernelSU-Next.
         type: string
         default: ''
       ksu_ref:
-        description: Override the branch/tag/sha in that repo. Empty = main (bakasu) or builtin (sukisu-nova).
+        description: Override the branch/tag/sha in that repo. Empty = main (bakasu), builtin (sukisu-nova) or dev-susfs (kernelsu-next).
         type: string
         default: ''
       susfs_ref:
@@ -271,18 +271,23 @@ jobs:
           done < <(find "$K" -type l -lname '*sm8650-*' -not -path '*/.git/*')
           [ "$bad" = 0 ]
 
-          # Both forks support SUSFS natively (CONFIG_KSU_SUSFS) when built in. SukiSU Nova keeps
-          # that variant on its "builtin" branch; its "main" branch is the LKM.
+          # Each source supports SUSFS natively (CONFIG_KSU_SUSFS) when built in. SukiSU Nova keeps
+          # that variant on its "builtin" branch; its "main" branch is the LKM. KernelSU Next itself
+          # has no such variant (its dev branch ships SUSFS as a loadable module of its own, and
+          # the SUSFS repo's KernelSU patch does not apply to it); pershoot's dev-susfs branch is
+          # KernelSU Next dev plus the SUSFS port, and accepts the official KernelSU Next manager.
           case "$KSU_FLAVOR" in
-            bakasu)      repo=Baka-SU/BakaSU;          ref=main;    label=BakaSU;        slug=bakasu ;;
-            sukisu-nova) repo=SukiSU-Nova/SukiSU-Nova; ref=builtin; label='SukiSU Nova'; slug=sukisunova ;;
+            bakasu)        repo=Baka-SU/BakaSU;          ref=main;      label=BakaSU;          slug=bakasu ;;
+            sukisu-nova)   repo=SukiSU-Nova/SukiSU-Nova; ref=builtin;   label='SukiSU Nova';   slug=sukisunova ;;
+            kernelsu-next) repo=pershoot/KernelSU-Next;  ref=dev-susfs; label='KernelSU Next'; slug=ksunext ;;
             *) echo "::error::unknown ksu '$KSU_FLAVOR'"; exit 1 ;;
           esac
           repo=${KSU_REPO_IN:-$repo}
           ref=${KSU_REF_IN:-$ref}
           # Full history and the default branch as a local branch: the forks derive their version
-          # code from a commit count (BakaSU: of HEAD, SukiSU Nova: of main). The code that ends
-          # up in the kernel is read back after the build.
+          # code from a commit count (BakaSU: of HEAD, SukiSU Nova: of main, KernelSU Next: of the
+          # commit it shares with origin's default branch). The code that ends up in the kernel
+          # is read back after the build.
           git clone -q --filter=blob:none "https://github.com/$repo" "$W/ksu"
           git -C "$W/ksu" fetch -q --tags origin "$ref"
           git -C "$W/ksu" checkout -q FETCH_HEAD
@@ -341,8 +346,8 @@ jobs:
           scripts/kconfig/merge_config.sh -m -O out out/.config \
             $c/vendor/pineapple_GKI.config $c/vendor/oplus/pineapple_GKI.config $c/vendor/oplus/waffle.config
           # SUSFS needs KernelSU built in, not =m. In BakaSU it is one of the hook methods (a Kconfig
-          # choice whose default is the tracepoint hook); SukiSU Nova's builtin branch has no such
-          # choice, and switching off an option that does not exist is a no-op.
+          # choice whose default is the tracepoint hook); the other two have no such choice, and
+          # switching off an option that does not exist is a no-op.
           scripts/config --file out/.config -e KSU -d KSU_TRACEPOINT_HOOK -e KSU_SUSFS
           make O=out olddefconfig
           grep -E '^CONFIG_(KSU|LTO_CLANG_THIN|MODVERSIONS|MODULE_SIG|AUTOFDO_CLANG)' out/.config
