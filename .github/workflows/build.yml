@@ -69,7 +69,7 @@ jobs:
       W: /mnt/k
       K: /mnt/k/kernel/oneplus/sm8650
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Free disk (the image leaves ~10 GB on a 72 GB root)
         run: |
@@ -133,7 +133,7 @@ jobs:
           { echo "rom=$rom"; echo "day=$day"; echo "ts=$ts"; echo "url=$url"; } >> "$GITHUB_OUTPUT"
 
       # the OTA is ~4 GB; keep each ROM's stock images so it is downloaded once
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         id: stock
         with:
           path: /mnt/k/stock
@@ -156,7 +156,7 @@ jobs:
 
       - name: Save stock images (the post-step never runs when the job dies)
         if: steps.stock.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: /mnt/k/stock
           key: stock-v2-${{ steps.rom.outputs.rom }}
@@ -183,7 +183,7 @@ jobs:
           echo "release=$rel kernel=$sha"
           { echo "rel=$rel"; echo "sha=$sha"; } >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         id: clang
         with:
           path: clang
@@ -197,7 +197,7 @@ jobs:
 
       - name: Save clang cache (the post-step never runs when the job dies)
         if: steps.clang.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: clang
           key: clang-r596125
@@ -441,7 +441,7 @@ jobs:
             echo "title=YAAP waffle $DAY: BakaSU $KSU_VERSION + SUSFS $SUSFS_VERSION"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.pack.outputs.name }}
           path: dist/
