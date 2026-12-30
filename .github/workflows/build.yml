@@ -4,7 +4,8 @@ name: Build YAAP waffle kernel (BakaSU + SUSFS built in)
 # compiled in, and repacks it into that ROM's boot.img.
 #
 # The build mirrors the ROM's own kernel build so the ROM's modules keep loading:
-# - kernel commit taken from the ROM's boot.img ("Linux version 6.1.x-@<hash>")
+# - kernel commit taken from the ROM's boot.img ("Linux version 6.1.x-@<hash>"); kernel_ref overrides
+#   it when YAAP has not pushed that commit, and then the CRC check below has to pass completely
 # - the real Oplus driver / devicetree repos checked out next to the kernel, where the kernel's
 #   symlinks expect them (kernel/oneplus/sm8650{,-modules,-devicetrees}) -- no stubs
 # - config = gki_defconfig + the device tree's fragments, same clang build as the ROM, ThinLTO
@@ -16,6 +17,10 @@ on:
     inputs:
       ota_url:
         description: YAAP waffle OTA zip to build for. Empty = newest in yaap/ota-info. Must be the build installed on the phone.
+        type: string
+        default: ''
+      kernel_ref:
+        description: branch/tag/sha in yaap/kernel_oneplus_sm8650 to build instead of the ROM's own commit. Only for when that commit is not public. Empty = the ROM's commit.
         type: string
         default: ''
       ksu_repo:
@@ -163,6 +168,8 @@ jobs:
 
       - name: Kernel commit of the ROM
         id: k
+        env:
+          KERNEL_REF: ${{ inputs.kernel_ref }}
         run: |
           set -euo pipefail
           mkdir -p "$W/unpack" && cd "$W/unpack"
@@ -179,9 +186,22 @@ jobs:
           # the release string carries the commit as 6.1.x-@<hash>; stock kbuild uses -g<hash>
           short=$(grep -oE -- '-(@|g)[0-9a-f]{7,40}' <<<"$rel" | head -1 | cut -c3-)
           [ -n "$short" ] || { echo "::error::no commit hash (-@<hash> / -g<hash>) in '$rel'"; exit 1; }
-          sha=$(gh api "repos/$KERNEL_REPO/commits/$short" --jq .sha)
-          echo "release=$rel kernel=$sha"
-          { echo "rel=$rel"; echo "sha=$sha"; } >> "$GITHUB_OUTPUT"
+          sha=$(gh api "repos/$KERNEL_REPO/commits/${KERNEL_REF:-$short}" --jq .sha) || {
+            if [ -n "$KERNEL_REF" ]; then
+              echo "::error::kernel_ref '$KERNEL_REF' not found in $KERNEL_REPO"
+            else
+              echo "::error::could not look up the ROM's kernel commit $short in $KERNEL_REPO (see the gh error above). If it is not public (yet), wait for YAAP to push it or pass kernel_ref"
+            fi
+            exit 1
+          }
+          # kernel_ref may name the ROM's own commit; only another one is a substitute
+          substitute=false
+          if [ "${sha:0:${#short}}" != "$short" ]; then
+            substitute=true
+            echo "::warning::building $sha instead of the ROM's commit $short; the source may differ from the ROM's"
+          fi
+          echo "release=$rel kernel=$sha substitute=$substitute"
+          { echo "rel=$rel"; echo "sha=$sha"; echo "short=$short"; echo "substitute=$substitute"; } >> "$GITHUB_OUTPUT"
 
       - uses: actions/cache@v6
         id: clang
@@ -231,6 +251,9 @@ jobs:
       - name: Sources (kernel, Oplus drivers, devicetrees, KernelSU, SUSFS)
         env:
           KERNEL_SHA: ${{ steps.k.outputs.sha }}
+          ROM_REL: ${{ steps.k.outputs.rel }}
+          ROM_SHORT: ${{ steps.k.outputs.short }}
+          SUBSTITUTE: ${{ steps.k.outputs.substitute }}
           ROM_TS: ${{ steps.rom.outputs.ts }}
           YAAP_BRANCH: ${{ inputs.yaap_branch }}
           KSU_REPO: ${{ inputs.ksu_repo }}
@@ -244,6 +267,15 @@ jobs:
           git -C "$K" remote add o "https://github.com/$KERNEL_REPO"
           git -C "$K" fetch -q --depth 1 o "$KERNEL_SHA"
           git -C "$K" checkout -q FETCH_HEAD
+          if [ "$SUBSTITUTE" = true ]; then
+            # the base version cannot be papered over: stop now, not after the build
+            base=$(make -s -C "$K" kernelversion)
+            [ "$base" = "${ROM_REL%%-*}" ] || { echo "::error::kernel_ref is Linux $base, the ROM's kernel is ${ROM_REL%%-*}"; exit 1; }
+            # scripts/setlocalversion prints this file instead of -@<HEAD>; the ROM's modules only
+            # load on the ROM's release string
+            grep -oE -- "-(@|g)$ROM_SHORT.*" <<<"$ROM_REL" > "$K/.scmversion"
+            echo "release suffix: $(cat "$K/.scmversion")"
+          fi
 
           # the sibling repos have no per-ROM tags: take what was on the branch when the ROM was built
           until=$(date -u -d "@$ROM_TS" +%Y-%m-%dT%H:%M:%SZ)
@@ -338,6 +370,7 @@ jobs:
         working-directory: /mnt/k/kernel/oneplus/sm8650
         env:
           WANT_REL: ${{ steps.k.outputs.rel }}
+          SUBSTITUTE: ${{ steps.k.outputs.substitute }}
         run: |
           set -euo pipefail
           # 1. same release string, or none of the ROM's modules load (vermagic)
@@ -376,17 +409,39 @@ jobs:
           cat "$W/abi.txt"
           abi=$(sed -n 's/^RESULT: //p' "$W/abi.txt" | tail -n1)
           abi=${abi:-unverified}
+          # With a substitute commit this check is the main evidence that the kernel fits the ROM,
+          # so "ok" must cover both module partitions and every module in them.
+          if [ "$SUBSTITUTE" = true ] && [ "$abi" = ok ]; then
+            vb=$(find "$mods" -path "$mods/vendor_boot-*" -name '*.ko' | wc -l)
+            vd=$(find "$mods" -path "$mods/vendor_dlkm/*" -name '*.ko' | wc -l)
+            if [ "$vb" = 0 ] || [ "$vd" = 0 ] || ! grep -qE '^modules found: .*, unreadable: 0$' "$W/abi.txt"; then
+              echo "incomplete check: vendor_boot $vb modules, vendor_dlkm $vd modules; $(grep '^modules found' "$W/abi.txt" || true)"
+              abi=unverified
+            fi
+          fi
+          flash=yes
           case "$abi" in
-            mismatch)   echo "::error::symbol CRCs differ from what the ROM's modules expect; those modules would not load" ;;
-            unverified) echo "::warning::no ROM module could be read; symbol CRCs were not checked" ;;
+            mismatch)
+              flash=no
+              echo "::error::symbol CRCs differ from what the ROM's modules expect; those modules would not load" ;;
+            unverified)
+              if [ "$SUBSTITUTE" = true ]; then
+                flash=no
+                echo "::error::the ROM's modules could not all be checked, which is required when kernel_ref replaces the ROM's commit"
+              else
+                echo "::warning::no ROM module could be read; symbol CRCs were not checked"
+              fi ;;
           esac
-          echo "abi=$abi" | tee -a "$GITHUB_OUTPUT"
+          { echo "abi=$abi"; echo "flash=$flash"; } | tee -a "$GITHUB_OUTPUT"
 
       - name: Repack boot.img
         id: pack
         env:
           DAY: ${{ steps.rom.outputs.day }}
           ABI: ${{ steps.check.outputs.abi }}
+          FLASH: ${{ steps.check.outputs.flash }}
+          ROM_SHORT: ${{ steps.k.outputs.short }}
+          SUBSTITUTE: ${{ steps.k.outputs.substitute }}
           ROM: ${{ steps.rom.outputs.rom }}
           KERNEL_SHA: ${{ steps.k.outputs.sha }}
           KSU_REPO: ${{ inputs.ksu_repo }}
@@ -394,7 +449,7 @@ jobs:
           set -euo pipefail
           out="$GITHUB_WORKSPACE/dist"
           name="boot-waffle-$DAY-bakasu$KSU_VERSION-susfs$SUSFS_VERSION"
-          [ "$ABI" = mismatch ] && name="DO-NOT-FLASH-$name"
+          [ "$FLASH" = yes ] || name="DO-NOT-FLASH-$name"
           mkdir -p "$W/repack" && cd "$W/repack"
           magiskboot unpack "$W/stock/boot.img"
           cp "$K/out/arch/arm64/boot/Image" kernel
@@ -410,6 +465,9 @@ jobs:
           {
             echo "ROM:           $ROM"
             echo "Kernel:        https://github.com/$KERNEL_REPO/commit/$KERNEL_SHA"
+            if [ "$SUBSTITUTE" = true ]; then
+              echo "               NOT the ROM's own commit ($ROM_SHORT); the version string below is the ROM's"
+            fi
             echo "Oplus drivers: https://github.com/$KERNEL_REPO-modules/commit/$SHA_MODULES"
             echo "Devicetrees:   https://github.com/$KERNEL_REPO-devicetrees/commit/$SHA_DEVICETREES"
             echo "KernelSU:      https://github.com/$KSU_REPO/commit/$SHA_KSU (version code $KSU_VERSION)"
@@ -433,6 +491,9 @@ jobs:
           # text of the release page (only used with publish_release)
           {
             echo "- YAAP Kernel [\`${KERNEL_SHA:0:8}\`](https://github.com/$KERNEL_REPO/commit/$KERNEL_SHA)"
+            if [ "$SUBSTITUTE" = true ]; then
+              echo "  - built in place of the ROM's own commit \`$ROM_SHORT\`; the source may differ slightly"
+            fi
             echo "- BakaSU [\`${SHA_KSU:0:8}\`](https://github.com/$KSU_REPO/commit/$SHA_KSU)"
             echo "- SUSFS [\`${SHA_SUSFS:0:8}\`](https://gitlab.com/simonpunk/susfs4ksu/-/commit/$SHA_SUSFS)"
           } > "$W/release-notes.md"
@@ -447,7 +508,7 @@ jobs:
           path: dist/
 
       - name: Release
-        if: inputs.publish_release && steps.check.outputs.abi != 'mismatch'
+        if: inputs.publish_release && steps.check.outputs.flash == 'yes'
         env:
           NAME: ${{ steps.pack.outputs.name }}
           TAG: ${{ steps.pack.outputs.name }}
@@ -457,8 +518,10 @@ jobs:
           gh release create "$TAG" "$W/release/$NAME.zip" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "$TITLE" --notes-file "$W/release-notes.md"
 
-      - name: Fail on a symbol CRC mismatch
-        if: steps.check.outputs.abi == 'mismatch'
+      - name: Fail when the image must not be flashed
+        if: steps.check.outputs.flash == 'no'
+        env:
+          ABI: ${{ steps.check.outputs.abi }}
         run: |
-          echo "::error::The image was built but does not match the ROM's module ABI. Do not flash it."
+          echo "::error::The image was built but the check against the ROM's modules ended in '$ABI'. Do not flash it."
           exit 1
